@@ -2,34 +2,111 @@ package consumer
 
 import (
     "context"
-    "github.com/segmentio/kafka-go"
     "log"
+    "sync"
+    "time"
+
+    "github.com/IBM/sarama"
 )
 
 type Consumer struct {
-    reader *kafka.Reader
+    group    sarama.ConsumerGroup
+    topics   []string
+    messages chan *sarama.ConsumerMessage
+    ready    chan struct{}
+    ctx      context.Context
+    cancel   context.CancelFunc
+    wg       sync.WaitGroup
 }
 
-func NewConsumer(brokerAddress string, topic string, groupID string) *Consumer {
-    r := kafka.NewReader(kafka.ReaderConfig{
-        Brokers:  []string{brokerAddress},
-        Topic:    topic,
-        GroupID:  groupID,
-        MinBytes: 10e3, // 10KB
-        MaxBytes: 10e6, // 10MB
-    })
-    return &Consumer{reader: r}
+type consumerGroupHandler struct {
+    messages chan *sarama.ConsumerMessage
+    ready    chan struct{}
 }
 
-func (c *Consumer) ReadMessage(ctx context.Context) (kafka.Message, error) {
-    msg, err := c.reader.ReadMessage(ctx)
-    if err != nil {
-        log.Printf("Error while reading message: %v", err)
-        return kafka.Message{}, err
+func (h *consumerGroupHandler) Setup(s sarama.ConsumerGroupSession) error {
+    close(h.ready)
+    return nil
+}
+
+func (h *consumerGroupHandler) Cleanup(s sarama.ConsumerGroupSession) error {
+    return nil
+}
+
+func (h *consumerGroupHandler) ConsumeClaim(sess sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+    for msg := range claim.Messages() {
+        // deliver message to the consumer
+        select {
+        case h.messages <- msg:
+            sess.MarkMessage(msg, "")
+        case <-sess.Context().Done():
+            return nil
+        }
     }
-    return msg, nil
+    return nil
+}
+
+func NewConsumer(brokers []string, groupID string, topics []string) (*Consumer, error) {
+    cfg := sarama.NewConfig()
+    cfg.Version = sarama.V2_1_0_0
+    cfg.Consumer.Return.Errors = true
+    cfg.Consumer.Offsets.Initial = sarama.OffsetNewest
+
+    group, err := sarama.NewConsumerGroup(brokers, groupID, cfg)
+    if err != nil {
+        return nil, err
+    }
+
+    ctx, cancel := context.WithCancel(context.Background())
+
+    c := &Consumer{
+        group:    group,
+        topics:   topics,
+        messages: make(chan *sarama.ConsumerMessage, 100),
+        ready:    make(chan struct{}),
+        ctx:      ctx,
+        cancel:   cancel,
+    }
+
+    c.wg.Add(1)
+    go c.consumeLoop()
+
+    return c, nil
+}
+
+func (c *Consumer) consumeLoop() {
+    defer c.wg.Done()
+    handler := &consumerGroupHandler{
+        messages: c.messages,
+        ready:    c.ready,
+    }
+
+    for {
+        if err := c.group.Consume(c.ctx, c.topics, handler); err != nil {
+            log.Printf("consumer error: %v", err)
+            time.Sleep(time.Second)
+        }
+        if c.ctx.Err() != nil {
+            return
+        }
+        // reset ready for next loop
+        handler.ready = make(chan struct{})
+    }
+}
+
+// ReadMessage returns the next message or context error.
+func (c *Consumer) ReadMessage(ctx context.Context) (*sarama.ConsumerMessage, error) {
+    select {
+    case <-ctx.Done():
+        return nil, ctx.Err()
+    case msg := <-c.messages:
+        return msg, nil
+    }
 }
 
 func (c *Consumer) Close() error {
-    return c.reader.Close()
+    c.cancel()
+    c.wg.Wait()
+    close(c.messages)
+    return c.group.Close()
 }
