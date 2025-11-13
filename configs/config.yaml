@@ -1,0 +1,11 @@
+broker:
+  addresses:
+    - "localhost:9092"
+  topic:
+    name: "example-topic"
+  consumer:
+    group_id: "example-group"
+  producer:
+    retries: 3
+    batch_size: 16384
+    linger_ms: 5
